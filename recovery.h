@@ -1,14 +1,16 @@
 #ifndef DPINGER_RECOVERY_H
 #define DPINGER_RECOVERY_H
 
-#define INITIAL_RECOVERY_CHECKS 10U
-#define MAX_RECOVERY_CHECKS 160U
-#define STABLE_CHECKS 600U
+#include <stdint.h>
 
-// Zero-initialize once per monitored host. A zero requirement means no recent failures.
+#define MAX_RECOVERY_MULTIPLIER 16U
+#define STABLE_MULTIPLIER 60U
+
+// Initialize base to the initial hold in checks. A zero requirement means no recent failures.
 struct recovery {
-    unsigned int required;
-    unsigned int healthy;
+    uint64_t base;
+    uint64_t required;
+    uint64_t healthy;
     unsigned int alarm_on;
 };
 
@@ -21,8 +23,8 @@ recovery_update(struct recovery *state, int failed)
     if (failed)
     {
         if (!state->required)
-            state->required = INITIAL_RECOVERY_CHECKS;
-        else if (state->healthy && state->required < MAX_RECOVERY_CHECKS)
+            state->required = state->base;
+        else if (state->healthy && state->required < state->base * MAX_RECOVERY_MULTIPLIER)
             state->required *= 2;
 
         state->healthy = 0;
@@ -33,7 +35,7 @@ recovery_update(struct recovery *state, int failed)
         state->healthy++;
         if (state->healthy >= state->required)
             state->alarm_on = 0;
-        if (state->healthy >= STABLE_CHECKS)
+        if (state->healthy >= state->base * STABLE_MULTIPLIER)
         {
             state->required = 0;
             state->healthy = 0;

@@ -11,7 +11,7 @@ healthy(struct recovery *host, unsigned int count)
 int
 main(void)
 {
-    struct recovery host = {0};
+    struct recovery host = {.base = 10};
     healthy(&host, 1000);
     assert(recovery_update(&host, 1));
     for (int i = 0; i < 1000; i++)
@@ -40,5 +40,14 @@ main(void)
     healthy(&host, 9);
     assert(recovery_update(&host, 0));
     assert(!host.alarm_on);
+    struct recovery custom = {.base = 3};
+    assert(recovery_update(&custom, 1));
+    healthy(&custom, 2);
+    assert(recovery_update(&custom, 0));
+    assert(recovery_update(&custom, 1));
+    healthy(&custom, 5);
+    assert(recovery_update(&custom, 0));
+    healthy(&custom, 174);
+    assert(custom.required == 0);
     return 0;
 }

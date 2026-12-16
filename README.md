@@ -69,7 +69,7 @@ enabled threshold (`-D` or `-L`). Both metrics share one host alarm. Syslog and
 the alert command report state changes only. Raw measurement reports continue
 during recovery.
 
-The first outage requires 10 consecutive healthy checks to clear. Each new
+By default, the first outage requires 10 consecutive healthy checks to clear. Each new
 failure after at least one healthy check doubles the requirement to 20, 40,
 80, then at most 160 checks. This applies even if recovery was still in
 progress. Consecutive failed checks count as one outage.
@@ -79,6 +79,11 @@ outage requires only 10 healthy checks again. These counts use the alert
 interval (`-A`, default one second). At the default interval the maximum
 recovery delay is about 2 minutes 40 seconds after the rolling averages
 return within limits. Restarting dpinger resets the history.
+
+Use `-H` to set the initial recovery time, rounded up to a whole number of
+alert checks. The maximum delay is 16 times that initial count and the
+history resets after 60 times that count. For example, `-A 2s -H 5s`
+starts at 3 checks (6 seconds) and doubles to 6 checks on relapse.
 
 For example, use `dpinger -f -D 250m -L 20 192.168.0.1` to monitor both
 latency and loss. Enable a loss threshold to detect a host that stops

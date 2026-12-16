@@ -1,6 +1,6 @@
 
 //
-// Copyright (c) 2015-2022, Denny Page
+// Copyright (c) 2015-2026, Denny Page
 // All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
@@ -28,8 +28,11 @@
 //
 
 
-// Silly that this is required for accept4 on Linux
-#define _GNU_SOURCE
+#if defined (__APPLE__)
+# define DISABLE_ACCEPT4
+#else
+# define _GNU_SOURCE    // Silly that this is required for accept4 on Linux
+#endif
 
 
 #include <stdio.h>
@@ -38,6 +41,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <limits.h>
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
@@ -64,10 +68,10 @@
 static const char *             progname;
 
 // Process ID file
-static unsigned int             foreground = 0;
 static const char *             pidfile_name = NULL;
 
 // Flags
+static unsigned int             foreground = 0;
 static unsigned int             flag_rewind = 0;
 static unsigned int             flag_syslog = 0;
 static unsigned int             flag_priority = 0;
@@ -105,6 +109,10 @@ static unsigned long            loss_alarm_threshold_percent = 0;
 static char *                   alert_cmd = NULL;
 static size_t                   alert_cmd_offset;
 
+// Interval before an alarm is cleared (hold time)
+static unsigned long            alarm_hold_msec = 0;
+#define DEFAULT_HOLD_PERIODS    10
+
 // Report file
 static const char *             report_name = NULL;
 static int                      report_fd;
@@ -114,6 +122,10 @@ static const char *             usocket_name = NULL;
 static int                      usocket_fd;
 
 static char                     identifier[64] = "\0";
+
+// Termination handling
+static volatile sig_atomic_t term_pending = 0;
+static volatile sig_atomic_t term_signum = 0;
 
 // Length of maximum output (dest_str alarm_flag average_latency_usec latency_deviation average_loss_percent)
 #define OUTPUT_MAX              (sizeof(identifier) + sizeof(dest_str) + sizeof(" 1 999999999999 999999999999 100\0"))
@@ -216,22 +228,15 @@ logger(
 //
 // Termination handler
 //
-__attribute__ ((noreturn))
 static void
 term_handler(
     int                         signum)
 {
-    // NB: This function may be simultaneously invoked by multiple threads
-    if (usocket_name)
+    if (term_pending == 0)
     {
-        (void) unlink(usocket_name);
+        term_pending = 1;
+        term_signum = signum;
     }
-    if (pidfile_name)
-    {
-        (void) unlink(pidfile_name);
-    }
-    logger("exiting on signal %d\n", signum);
-    exit(0);
 }
 
 
@@ -554,7 +559,7 @@ report_thread(
         report(&average_latency_usec, &latency_deviation, &average_loss_percent);
 
         len = snprintf(buf, sizeof(buf), "%s%lu %lu %lu\n", identifier, average_latency_usec, latency_deviation, average_loss_percent);
-        if (len < 0 || (size_t) len > sizeof(buf))
+        if (len < 0 || (size_t) len >= sizeof(buf))
         {
             logger("error formatting output in report thread\n");
         }
@@ -562,6 +567,10 @@ report_thread(
         rs = write(report_fd, buf, (size_t) len);
         if (rs == -1)
         {
+            if (errno == EPIPE)
+            {
+                exit(EXIT_SUCCESS);
+            }
             logger("write error in report thread: %d\n", errno);
         }
         else if (rs != len)
@@ -572,7 +581,7 @@ report_thread(
         if (flag_rewind)
         {
             (void) ftruncate(report_fd, len);
-            (void) lseek(report_fd, SEEK_SET, 0);
+            (void) lseek(report_fd, 0, SEEK_SET);
         }
     }
 }
@@ -598,6 +607,9 @@ alert_thread(
     // Set up the timespec for nanosleep
     sleeptime.tv_sec = alert_interval_msec / 1000;
     sleeptime.tv_nsec = (alert_interval_msec % 1000) * 1000000;
+
+    // Set number of alarm hold periods
+    host.base = 1 + (alarm_hold_msec - 1) / alert_interval_msec;
 
     while (1)
     {
@@ -657,7 +669,7 @@ usocket_thread(
 
     while (1)
     {
-#if defined(DISABLE_ACCEPT4) || defined(__APPLE__)
+#if defined(DISABLE_ACCEPT4)
         // Legacy
         sock_fd = accept(usocket_fd, NULL, NULL);
         (void) fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
@@ -665,11 +677,16 @@ usocket_thread(
 #else
         sock_fd = accept4(usocket_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #endif
+        if (sock_fd == -1)
+        {
+            logger("accept error in usocket thread: %d\n", errno);
+            continue;
+        }
 
         report(&average_latency_usec, &latency_deviation, &average_loss_percent);
 
         len = snprintf(buf, sizeof(buf), "%s%lu %lu %lu\n", identifier, average_latency_usec, latency_deviation, average_loss_percent);
-        if (len < 0 || (size_t) len > sizeof(buf))
+        if (len < 0 || (size_t) len >= sizeof(buf))
         {
             logger("error formatting output in usocket thread\n");
         }
@@ -677,7 +694,10 @@ usocket_thread(
         rs = write(sock_fd, buf, (size_t) len);
         if (rs == -1)
         {
-            logger("write error in usocket thread: %d\n", errno);
+            if (errno != EPIPE)
+            {
+                logger("write error in usocket thread: %d\n", errno);
+            }
         }
         else if (rs != len)
         {
@@ -798,14 +818,15 @@ get_length_arg(
 static void
 usage(void)
 {
-    fprintf(stderr, "Dpinger version 3.2\n\n");
+    fprintf(stderr, "Dpinger version 3.7\n\n");
     fprintf(stderr, "Usage:\n");
-    fprintf(stderr, "  %s [-f] [-R] [-S] [-P] [-B bind_addr] [-s send_interval] [-l loss_interval] [-t time_period] [-r report_interval] [-d data_length] [-o output_file] [-A alert_interval] [-D latency_alarm] [-L loss_alarm] [-C alert_cmd] [-i identifier] [-u usocket] [-p pidfile] dest_addr\n\n", progname);
+    fprintf(stderr, "  %s [-f] [-R] [-S] [-P] [-h] [-B bind_addr] [-s send_interval] [-l loss_interval] [-t time_period] [-r report_interval] [-d data_length] [-o output_file] [-A alert_interval] [-D latency_alarm] [-L loss_alarm] [-H hold_interval] [-C alert_cmd] [-i identifier] [-u usocket] [-p pidfile] dest_addr\n\n", progname);
     fprintf(stderr, "  options:\n");
     fprintf(stderr, "    -f run in foreground\n");
     fprintf(stderr, "    -R rewind output file between reports\n");
     fprintf(stderr, "    -S log warnings via syslog\n");
     fprintf(stderr, "    -P priority scheduling for receive thread (requires root)\n");
+    fprintf(stderr, "    -h display usage\n");
     fprintf(stderr, "    -B bind (source) address\n");
     fprintf(stderr, "    -s time interval between echo requests (default 500ms)\n");
     fprintf(stderr, "    -l time interval before packets are treated as lost (default 4x send interval)\n");
@@ -816,6 +837,7 @@ usage(void)
     fprintf(stderr, "    -A time interval between alerts (default 1s)\n");
     fprintf(stderr, "    -D time threshold for latency alarm (default none)\n");
     fprintf(stderr, "    -L percent threshold for loss alarm (default none)\n");
+    fprintf(stderr, "    -H initial recovery time, doubles on relapse up to 16x (default 10x alert interval)\n");
     fprintf(stderr, "    -C optional command to be invoked via system() for alerts\n");
     fprintf(stderr, "    -i identifier text to include in output\n");
     fprintf(stderr, "    -u unix socket name for polling\n");
@@ -827,10 +849,11 @@ usage(void)
     fprintf(stderr, "    the output format is \"latency_avg latency_stddev loss_pct\"\n");
     fprintf(stderr, "    latency values are output in microseconds\n");
     fprintf(stderr, "    loss percentage is reported in whole numbers of 0-100\n");
-    fprintf(stderr, "    resolution of loss calculation is: 100 * send_interval / (time_period - loss_interval)\n\n");
-    fprintf(stderr, "    the alert_cmd is invoked as \"alert_cmd dest_addr alarm_flag latency_avg loss_avg\"\n");
+    fprintf(stderr, "    resolution of loss calculation is: 100 / ((time_period - loss_interval) / send_interval)\n\n");
+    fprintf(stderr, "    the alert_cmd is invoked as \"alert_cmd dest_addr alarm_flag latency_avg latency_stddev loss_pct\"\n");
     fprintf(stderr, "    alarm_flag is set to 1 if either latency or loss is in alarm state\n");
-    fprintf(stderr, "    alarm_flag will return to 0 when both have have cleared alarm state\n\n");
+    fprintf(stderr, "    alarm_flag will return to 0 when both have have cleared alarm state\n");
+    fprintf(stderr, "    alarm hold time begins when the source of the alarm returns to normal\n\n");
 }
 
 
@@ -846,7 +869,14 @@ fatal(
     va_list                 args;
 
     va_start(args, format);
-    vfprintf(stderr, format, args);
+    if (flag_syslog)
+    {
+        vsyslog(LOG_ERR, format, args);
+    }
+    else
+    {
+        vfprintf(stderr, format, args);
+    }
     va_end(args);
 
     exit(EXIT_FAILURE);
@@ -871,7 +901,7 @@ parse_args(
 
     progname = argv[0];
 
-    while((opt = getopt(argc, argv, "fRSPB:s:l:t:r:d:o:A:D:L:C:i:u:p:")) != -1)
+    while((opt = getopt(argc, argv, "fhRSPB:s:l:t:r:d:o:A:D:L:H:C:i:u:p:")) != -1)
     {
         switch (opt)
         {
@@ -964,6 +994,14 @@ parse_args(
             }
             break;
 
+        case 'H':
+            r = get_time_arg_msec(optarg, &alarm_hold_msec);
+            if (r)
+            {
+                fatal("invalid alarm hold interval %s\n", optarg);
+            }
+            break;
+
         case 'C':
             alert_cmd_offset = strlen(optarg);
             alert_cmd = malloc(alert_cmd_offset + OUTPUT_MAX);
@@ -994,6 +1032,7 @@ parse_args(
             pidfile_name = optarg;
             break;
 
+        case 'h':
         default:
             usage();
             exit(EXIT_FAILURE);
@@ -1004,7 +1043,7 @@ parse_args(
     if (argc != optind + 1)
     {
         usage();
-        exit(EXIT_FAILURE);
+        fatal("incorrect number of parameters\n");
     }
     dest_arg = argv[optind];
 
@@ -1022,9 +1061,9 @@ parse_args(
 
     // Ensure we don't have sequence space issues. This really should only be hit by
     // complete accident. Even a ratio of 16384:1 would be excessive.
-    if (time_period_msec / send_interval_msec > 65536)
+    if (time_period_msec / send_interval_msec > 65535)
     {
-        fatal("the ratio of time period to send interval cannot exceed 65536:1\n");
+        fatal("the ratio of time period to send interval cannot exceed 65535:1\n");
     }
 
     // Check destination address
@@ -1125,7 +1164,7 @@ main(
         perror("socket");
         fatal("cannot create send socket\n");
     }
-    (void) fcntl(send_sock, F_SETFL, FD_CLOEXEC);
+    (void) fcntl(send_sock, F_SETFD, FD_CLOEXEC);
     (void) setsockopt(send_sock, SOL_SOCKET, SO_SNDBUF, &buflen, sizeof(buflen));
 
     recv_sock = socket(af_family, SOCK_RAW, ip_proto);
@@ -1134,7 +1173,7 @@ main(
         perror("socket");
         fatal("cannot create recv socket\n");
     }
-    (void) fcntl(recv_sock, F_SETFL, FD_CLOEXEC);
+    (void) fcntl(recv_sock, F_SETFD, FD_CLOEXEC);
     (void) setsockopt(recv_sock, SOL_SOCKET, SO_RCVBUF, &buflen, sizeof(buflen));
 
     // Bind our sockets to an address if requested
@@ -1208,7 +1247,7 @@ main(
             }
 
             // Reset the pid file
-            (void) lseek(pidfile_fd, 0, 0);
+            (void) lseek(pidfile_fd, 0, SEEK_SET);
             r = ftruncate(pidfile_fd, 0);
             if (r == -1)
             {
@@ -1249,12 +1288,12 @@ main(
             perror("socket");
             fatal("cannot create unix domain socket\n");
         }
-        (void) fcntl(usocket_fd, F_SETFL, FD_CLOEXEC);
+        (void) fcntl(usocket_fd, F_SETFD, FD_CLOEXEC);
         (void) unlink(usocket_name);
 
         memset(&uaddr, 0, sizeof(uaddr));
         uaddr.sun_family = AF_UNIX;
-        strcpy(uaddr.sun_path, usocket_name);
+        strncpy(uaddr.sun_path, usocket_name, sizeof(uaddr.sun_path));
         r = bind(usocket_fd, (struct sockaddr *) &uaddr, sizeof(uaddr));
         if (r == -1)
         {
@@ -1304,11 +1343,15 @@ main(
     (void) sigaction(SIGTERM, &act, NULL);
     (void) sigaction(SIGINT, &act, NULL);
 
+    // Ignore SIGPIPE
+    act.sa_handler = SIG_IGN;
+    (void) sigaction(SIGPIPE, &act, NULL);
+
     // Write pid file
     if (pidfile_fd != -1)
     {
         len = snprintf(pidbuf, sizeof(pidbuf), "%u\n", (unsigned) getpid());
-        if (len < 0 || (size_t) len > sizeof(pidbuf))
+        if (len < 0 || (size_t) len >= sizeof(pidbuf))
         {
             fatal("error formatting pidfile\n");
         }
@@ -1358,6 +1401,16 @@ main(
         fatal("getnameinfo of destination address failed\n");
     }
 
+    // Default alarm hold if not explicitly set
+    if (alarm_hold_msec == 0)
+    {
+        if (alert_interval_msec > ULONG_MAX / DEFAULT_HOLD_PERIODS)
+            fatal("alert interval too large for default alarm hold\n");
+        alarm_hold_msec = alert_interval_msec * DEFAULT_HOLD_PERIODS;
+    }
+    if (1 + (alarm_hold_msec - 1) / alert_interval_msec > UINT64_MAX / STABLE_MULTIPLIER)
+        fatal("alarm hold interval too large for adaptive recovery\n");
+
     if (bind_addr_len)
     {
         r = getnameinfo((struct sockaddr *) &bind_addr, bind_addr_len, bind_str, sizeof(bind_str), NULL, 0, NI_NUMERICHOST);
@@ -1367,9 +1420,9 @@ main(
         }
     }
 
-    logger("send_interval %lums  loss_interval %lums  time_period %lums  report_interval %lums  data_len %lu  alert_interval %lums  latency_alarm %lums  loss_alarm %lu%%  dest_addr %s  bind_addr %s  identifier \"%s\"\n",
+    logger("send_interval %lums  loss_interval %lums  time_period %lums  report_interval %lums  data_len %lu  alert_interval %lums  latency_alarm %lums  loss_alarm %lu%%  alarm_hold %lums  dest_addr %s  bind_addr %s  identifier \"%s\"\n",
            send_interval_msec, loss_interval_msec, time_period_msec, report_interval_msec, echo_data_len,
-           alert_interval_msec, latency_alarm_threshold_msec, loss_alarm_threshold_percent,
+           alert_interval_msec, latency_alarm_threshold_msec, loss_alarm_threshold_percent, alarm_hold_msec,
            dest_str, bind_str, identifier);
 
     // Set my echo id
@@ -1399,7 +1452,7 @@ main(
         if (r == -1)
         {
             perror("sched_get_priority_min");
-            fatal("cannot determin minimum shceduling priority for SCHED_RR\n");
+            fatal("cannot determine minimum scheduling priority for SCHED_RR\n");
         }
         thread_sched_param.sched_priority = r;
 
@@ -1452,9 +1505,20 @@ main(
         }
     }
 
-    // Wait (forever) for last thread started
-    pthread_join(thread, NULL);
+    // Wait (forever)
+    while (term_pending == 0)
+    {
+        pause();
+    }
 
-    // notreached
-    return 0;
+    if (usocket_name)
+    {
+        (void) unlink(usocket_name);
+    }
+    if (pidfile_name)
+    {
+        (void) unlink(pidfile_name);
+    }
+    logger("exiting on signal %d\n", (int) term_signum);
+    exit(EXIT_SUCCESS);
 }
