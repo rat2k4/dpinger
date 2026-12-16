@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
+#include "recovery.h"
 #include <signal.h>
 
 #include <netdb.h>
@@ -103,9 +104,6 @@ static unsigned long            loss_alarm_threshold_percent = 0;
 // Command to invoke for alerts
 static char *                   alert_cmd = NULL;
 static size_t                   alert_cmd_offset;
-
-// Number of periods to wait to declare an alarm as cleared
-#define ALARM_DECAY_PERIODS     10
 
 // Report file
 static const char *             report_name = NULL;
@@ -593,10 +591,8 @@ alert_thread(
     unsigned long               average_latency_usec;
     unsigned long               latency_deviation;
     unsigned long               average_loss_percent;
-    unsigned int                latency_alarm_decay = 0;
-    unsigned int                loss_alarm_decay = 0;
-    unsigned int                alert = 0;
-    unsigned int                alarm_on;
+    struct recovery             host = {0};
+    int                         failed;
     int                         r;
 
     // Set up the timespec for nanosleep
@@ -613,53 +609,12 @@ alert_thread(
 
         report(&average_latency_usec, &latency_deviation, &average_loss_percent);
 
-        if (latency_alarm_threshold_usec)
+        failed = (latency_alarm_threshold_usec && average_latency_usec > latency_alarm_threshold_usec) ||
+                 (loss_alarm_threshold_percent && average_loss_percent > loss_alarm_threshold_percent);
+
+        if (recovery_update(&host, failed))
         {
-            if (average_latency_usec > latency_alarm_threshold_usec)
-            {
-                if (latency_alarm_decay == 0)
-                {
-                    alert = 1;
-                }
-
-                latency_alarm_decay = ALARM_DECAY_PERIODS;
-            }
-            else if (latency_alarm_decay)
-            {
-                latency_alarm_decay--;
-                if (latency_alarm_decay == 0)
-                {
-                    alert = 1;
-                }
-            }
-        }
-
-        if (loss_alarm_threshold_percent)
-        {
-            if (average_loss_percent > loss_alarm_threshold_percent)
-            {
-                if (loss_alarm_decay == 0)
-                {
-                    alert = 1;
-                }
-
-                loss_alarm_decay = ALARM_DECAY_PERIODS;
-            }
-            else if (loss_alarm_decay)
-            {
-                loss_alarm_decay--;
-                if (loss_alarm_decay == 0)
-                {
-                    alert = 1;
-                }
-            }
-        }
-
-        if (alert)
-        {
-            alert = 0;
-
-            alarm_on = latency_alarm_decay || loss_alarm_decay;
+            unsigned int alarm_on = host.alarm_on;
             logger("%s%s: %s latency %luus stddev %luus loss %lu%%\n", identifier, dest_str, alarm_on ? "Alarm" : "Clear", average_latency_usec, latency_deviation, average_loss_percent);
 
             if (alert_cmd)
@@ -702,10 +657,10 @@ usocket_thread(
 
     while (1)
     {
-#if defined(DISABLE_ACCEPT4)
+#if defined(DISABLE_ACCEPT4) || defined(__APPLE__)
         // Legacy
         sock_fd = accept(usocket_fd, NULL, NULL);
-        (void) fcntl(sock_fd, F_SETFL, FD_CLOEXEC);
+        (void) fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
         (void) fcntl(sock_fd, F_SETFL, fcntl(sock_fd, F_GETFL, 0) | O_NONBLOCK);
 #else
         sock_fd = accept4(usocket_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);

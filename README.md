@@ -61,3 +61,27 @@ Produce a report every 60 seconds and append it to /tmp/dpinger.out.
   Monitor IP address 8.8.8.8 for latency and loss. Send echo requests every five seconds and
   average results over 10 minutes. Log alerts via syslog including identifier string "Comcast"
   if average loss exceeds 10 percent. Record process id in /run/dpinger.
+
+## Adaptive alarm recovery
+
+An alarm starts on the first check where average latency or loss exceeds an
+enabled threshold (`-D` or `-L`). Both metrics share one host alarm. Syslog and
+the alert command report state changes only. Raw measurement reports continue
+during recovery.
+
+The first outage requires 10 consecutive healthy checks to clear. Each new
+failure after at least one healthy check doubles the requirement to 20, 40,
+80, then at most 160 checks. This applies even if recovery was still in
+progress. Consecutive failed checks count as one outage.
+
+After 600 consecutive healthy checks, including the recovery period, the next
+outage requires only 10 healthy checks again. These counts use the alert
+interval (`-A`, default one second). At the default interval the maximum
+recovery delay is about 2 minutes 40 seconds after the rolling averages
+return within limits. Restarting dpinger resets the history.
+
+For example, use `dpinger -f -D 250m -L 20 192.168.0.1` to monitor both
+latency and loss. Enable a loss threshold to detect a host that stops
+replying entirely, since latency is reported as zero without replies.
+
+Run `make test` to check recovery behavior without network access.

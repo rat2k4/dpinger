@@ -3,3 +3,6 @@
 /dpinger.full
 /dpinger.o
 /.*.swp
+/test_recovery
+/test_recovery.dSYM/
+/dpinger.dSYM/
