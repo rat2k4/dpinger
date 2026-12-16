@@ -4,6 +4,6 @@ MAN=
 BINDIR=	${PREFIX}/bin
 WARNS=	6
 
-LDADD=	-lpthread
+LDADD=	-lpthread -lm
 
 .include <bsd.prog.mk>

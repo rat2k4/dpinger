@@ -64,26 +64,34 @@ Produce a report every 60 seconds and append it to /tmp/dpinger.out.
 
 ## Adaptive alarm recovery
 
+Adaptive recovery with a 30-minute penalty half-life is enabled by default
+whenever you set a latency or loss threshold. No `-H` or `-A` flag is needed.
+Without thresholds, dpinger reports measurements only.
+
 An alarm starts on the first check where average latency or loss exceeds an
 enabled threshold (`-D` or `-L`). Both metrics share one host alarm. Syslog and
 the alert command report state changes only. Raw measurement reports continue
 during recovery.
 
-By default, the first outage requires 10 consecutive healthy checks to clear. Each new
-failure after at least one healthy check doubles the requirement to 20, 40,
-80, then at most 160 checks. This applies even if recovery was still in
-progress. Consecutive failed checks count as one outage.
+The first outage takes 10 consecutive healthy checks to clear by default.
+Set the initial hold with `-H`, rounded up to whole alert intervals (`-A`,
+default one second). The current hold stays fixed until the alarm clears
+or the host fails again after at least one healthy check. Consecutive
+failed checks count as one outage.
 
-After 600 consecutive healthy checks, including the recovery period, the next
-outage requires only 10 healthy checks again. These counts use the alert
-interval (`-A`, default one second). At the default interval the maximum
-recovery delay is about 2 minutes 40 seconds after the rolling averages
-return within limits. Restarting dpinger resets the history.
+Each outage sets the next hold to twice the current unrounded hold, capped
+at 16 times the initial hold. Only the extra time above the initial hold
+decays. Every healthy check counts toward a 30-minute half-life, including
+checks during recovery. At the next failure, dpinger calculates the remaining
+extra time and rounds it to the nearest check for the alarm. It keeps the
+fractional value for future calculations. Restarting clears the history.
 
-Use `-H` to set the initial recovery time, rounded up to a whole number of
-alert checks. The maximum delay is 16 times that initial count and the
-history resets after 60 times that count. For example, `-A 2s -H 5s`
-starts at 3 checks (6 seconds) and doubles to 6 checks on relapse.
+With defaults, a pending 160-second hold has 150 extra seconds. After
+30 healthy minutes the next outage requires 85 seconds. With 10 healthy
+minutes between each outage, successive holds are 10, 18, 31, 51, 82 and
+129 seconds, then remain at 129 seconds for that pattern. Healthy time
+is measured in completed alert intervals, so a slow alert command can
+extend the elapsed wall time.
 
 For example, use `dpinger -f -D 250m -L 20 192.168.0.1` to monitor both
 latency and loss. Enable a loss threshold to detect a host that stops

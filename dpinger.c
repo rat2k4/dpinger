@@ -95,7 +95,7 @@ static unsigned long            loss_interval_usec = 0;
 static unsigned long            report_interval_msec = 1000;
 
 // Interval between alert checks in ms
-static unsigned long            alert_interval_msec = 1000;
+static unsigned long            alert_interval_msec = DEFAULT_ALERT_INTERVAL_MS;
 
 // Threshold for triggering alarms based on latency
 // Input from command line in ms and used in us
@@ -111,7 +111,6 @@ static size_t                   alert_cmd_offset;
 
 // Interval before an alarm is cleared (hold time)
 static unsigned long            alarm_hold_msec = 0;
-#define DEFAULT_HOLD_PERIODS    10
 
 // Report file
 static const char *             report_name = NULL;
@@ -600,16 +599,13 @@ alert_thread(
     unsigned long               average_latency_usec;
     unsigned long               latency_deviation;
     unsigned long               average_loss_percent;
-    struct recovery             host = {0};
+    struct recovery             host = recovery_init(alert_interval_msec, alarm_hold_msec);
     int                         failed;
     int                         r;
 
     // Set up the timespec for nanosleep
     sleeptime.tv_sec = alert_interval_msec / 1000;
     sleeptime.tv_nsec = (alert_interval_msec % 1000) * 1000000;
-
-    // Set number of alarm hold periods
-    host.base = 1 + (alarm_hold_msec - 1) / alert_interval_msec;
 
     while (1)
     {
@@ -837,7 +833,7 @@ usage(void)
     fprintf(stderr, "    -A time interval between alerts (default 1s)\n");
     fprintf(stderr, "    -D time threshold for latency alarm (default none)\n");
     fprintf(stderr, "    -L percent threshold for loss alarm (default none)\n");
-    fprintf(stderr, "    -H initial recovery time, doubles on relapse up to 16x (default 10x alert interval)\n");
+    fprintf(stderr, "    -H initial hold for adaptive recovery (enabled by default with alarms, 10x alert interval, max 16x initial, penalty half-life 30 min)\n");
     fprintf(stderr, "    -C optional command to be invoked via system() for alerts\n");
     fprintf(stderr, "    -i identifier text to include in output\n");
     fprintf(stderr, "    -u unix socket name for polling\n");
@@ -1401,14 +1397,9 @@ main(
         fatal("getnameinfo of destination address failed\n");
     }
 
-    // Default alarm hold if not explicitly set
-    if (alarm_hold_msec == 0)
-    {
-        if (alert_interval_msec > ULONG_MAX / DEFAULT_HOLD_PERIODS)
-            fatal("alert interval too large for default alarm hold\n");
-        alarm_hold_msec = alert_interval_msec * DEFAULT_HOLD_PERIODS;
-    }
-    if (1 + (alarm_hold_msec - 1) / alert_interval_msec > UINT64_MAX / STABLE_MULTIPLIER)
+    if (!alarm_hold_msec && alert_interval_msec > ULONG_MAX / DEFAULT_HOLD_PERIODS)
+        fatal("alert interval too large for default alarm hold\n");
+    if (recovery_init(alert_interval_msec, alarm_hold_msec).base > UINT64_MAX / MAX_RECOVERY_MULTIPLIER)
         fatal("alarm hold interval too large for adaptive recovery\n");
 
     if (bind_addr_len)
@@ -1422,7 +1413,8 @@ main(
 
     logger("send_interval %lums  loss_interval %lums  time_period %lums  report_interval %lums  data_len %lu  alert_interval %lums  latency_alarm %lums  loss_alarm %lu%%  alarm_hold %lums  dest_addr %s  bind_addr %s  identifier \"%s\"\n",
            send_interval_msec, loss_interval_msec, time_period_msec, report_interval_msec, echo_data_len,
-           alert_interval_msec, latency_alarm_threshold_msec, loss_alarm_threshold_percent, alarm_hold_msec,
+           alert_interval_msec, latency_alarm_threshold_msec, loss_alarm_threshold_percent,
+           alarm_hold_msec ? alarm_hold_msec : alert_interval_msec * DEFAULT_HOLD_PERIODS,
            dest_str, bind_str, identifier);
 
     // Set my echo id
